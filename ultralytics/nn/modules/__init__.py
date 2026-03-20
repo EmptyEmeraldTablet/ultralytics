@@ -93,6 +93,7 @@ from .head import (
     YOLOESegment26,
     v10Detect,
 )
+from .simam import SimAM
 from .transformer import (
     AIFI,
     MLP,
@@ -177,6 +178,7 @@ __all__ = (
     "SCDown",
     "Segment",
     "Segment26",
+    "SimAM",
     "SpatialAttention",
     "TorchVision",
     "TransformerBlock",
