@@ -60,6 +60,7 @@ from .block import (
     SCDown,
     TorchVision,
 )
+from .bifpn import BiFPNFuse
 from .conv import (
     CBAM,
     ChannelAttention,
@@ -131,6 +132,7 @@ __all__ = (
     "BNContrastiveHead",
     "Bottleneck",
     "BottleneckCSP",
+    "BiFPNFuse",
     "C2f",
     "C2fAttn",
     "C2fCIB",
