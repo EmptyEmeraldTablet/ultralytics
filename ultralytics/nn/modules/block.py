@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ultralytics.utils.torch_utils import fuse_conv_and_bn
 
@@ -35,6 +37,9 @@ __all__ = (
     "C2fAttn",
     "C2fCIB",
     "C2fPSA",
+    "CoTBlock",
+    "CoTBottleneck",
+    "CoTLayer",
     "C3Ghost",
     "C3k2",
     "C3x",
@@ -316,6 +321,129 @@ class C2f(nn.Module):
         y = self.cv1(x).split((self.c, self.c), 1)
         y = [y[0], y[1]]
         y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
+
+def _local_conv_torch(x: torch.Tensor, weight: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Torch fallback for CoT local convolution (unfold + weighted sum)."""
+    b, c, h, w = x.shape
+    _, _, c_w, kk, _, _ = weight.shape
+    if kk != kernel_size * kernel_size:
+        raise ValueError("CoT weight kernel size mismatch.")
+    if c % c_w != 0:
+        raise ValueError("CoT weight channels must divide input channels.")
+
+    x_unfold = F.unfold(x, kernel_size=kernel_size, padding=kernel_size // 2)
+    x_unfold = x_unfold.view(b, c // c_w, c_w, kk, h, w)
+    weight = weight.view(b, 1, c_w, kk, h, w)
+    out = (weight.unsqueeze(2) * x_unfold.unsqueeze(1)).sum(dim=4)
+    return out.view(b, c, h, w)
+
+
+class CoTLayer(nn.Module):
+    """Contextual Transformer layer (CoT) adapted for YOLO blocks."""
+
+    def __init__(self, dim: int, kernel_size: int = 3, share_planes: int = 8, factor: int = 2):
+        super().__init__()
+        self.dim = dim
+        self.kernel_size = kernel_size
+        self.share_planes = share_planes
+        self.factor = factor
+
+        self.key_embed = nn.Sequential(
+            nn.Conv2d(dim, dim, kernel_size, stride=1, padding=kernel_size // 2, groups=4, bias=False),
+            nn.BatchNorm2d(dim),
+            nn.ReLU(inplace=True),
+        )
+
+        self.embed = nn.Sequential(
+            nn.Conv2d(2 * dim, dim // factor, 1, bias=False),
+            nn.BatchNorm2d(dim // factor),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(dim // factor, (kernel_size**2) * dim // share_planes, kernel_size=1),
+            nn.GroupNorm(num_groups=dim // share_planes, num_channels=(kernel_size**2) * dim // share_planes),
+        )
+
+        self.conv1x1 = nn.Sequential(
+            nn.Conv2d(dim, dim, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(dim),
+        )
+
+        self.bn = nn.BatchNorm2d(dim)
+        self.act = nn.SiLU(inplace=True)
+
+        reduction_factor = 4
+        self.radix = 2
+        attn_chs = max(dim * self.radix // reduction_factor, 32)
+        self.se = nn.Sequential(
+            nn.Conv2d(dim, attn_chs, 1),
+            nn.BatchNorm2d(attn_chs),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(attn_chs, self.radix * dim, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        k = self.key_embed(x)
+        qk = torch.cat([x, k], dim=1)
+        b, _, h, w = qk.size()
+
+        w_dyn = self.embed(qk)
+        w_dyn = w_dyn.view(
+            b,
+            1,
+            self.dim // self.share_planes,
+            self.kernel_size * self.kernel_size,
+            h,
+            w,
+        )
+
+        x = self.conv1x1(x)
+        x = _local_conv_torch(x, w_dyn, self.kernel_size)
+        x = self.bn(x)
+        x = self.act(x)
+
+        x_stack = torch.stack([x, k], dim=2)  # (B, C, 2, H, W)
+        x_gap = x_stack.sum(dim=2).mean((2, 3), keepdim=True)
+        x_attn = self.se(x_gap).view(b, self.dim, self.radix)
+        x_attn = F.softmax(x_attn, dim=2)
+        out = (x_stack * x_attn.view(b, self.dim, self.radix, 1, 1)).sum(dim=2)
+        return out.contiguous()
+
+
+class CoTBottleneck(nn.Module):
+    """Bottleneck with CoT layer in the middle."""
+
+    def __init__(self, c1: int, c2: int, shortcut: bool = True, e: float = 0.5):
+        super().__init__()
+        c_ = int(c2 * e)
+        self.cv1 = Conv(c1, c_, 1, 1)
+        self.cot = CoTLayer(c_)
+        self.cv2 = Conv(c_, c2, 1, 1)
+        self.add = shortcut and c1 == c2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.cv2(self.cot(self.cv1(x)))
+        return x + y if self.add else y
+
+
+class CoTBlock(nn.Module):
+    """C2f-style block using CoT bottlenecks."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, shortcut: bool = False, e: float = 0.5):
+        super().__init__()
+        self.c = int(c2 * e)
+        self.cv1 = Conv(c1, 2 * self.c, 1, 1)
+        self.cv2 = Conv((2 + n) * self.c, c2, 1)
+        self.m = nn.ModuleList(CoTBottleneck(self.c, self.c, shortcut, e=1.0) for _ in range(n))
+        self.use_checkpoint = os.getenv("COT_CHECKPOINT", "1").lower() not in {"0", "false", "no"}
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = list(self.cv1(x).chunk(2, 1))
+        for m in self.m:
+            if self.use_checkpoint and self.training:
+                y.append(checkpoint(m, y[-1], use_reentrant=False))
+            else:
+                y.append(m(y[-1]))
         return self.cv2(torch.cat(y, 1))
 
 
