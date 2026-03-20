@@ -30,6 +30,7 @@ from ultralytics.nn.modules import (
     ADown,
     Bottleneck,
     BottleneckCSP,
+    BiFPNFuse,
     C2f,
     C2fAttn,
     C2fCIB,
@@ -1707,6 +1708,9 @@ def parse_model(d, ch, verbose=True):
             args = [c1, c2, *args[1:]]
         elif m is CBFuse:
             c2 = ch[f[-1]]
+        elif m is BiFPNFuse:
+            c2 = args[0]
+            args = [c2, [ch[x] for x in f]]
         elif m in frozenset({TorchVision, Index}):
             c2 = args[0]
             c1 = ch[f]
